@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import random
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -214,10 +215,11 @@ def run(args: argparse.Namespace) -> None:
         if stale_ids:
             if len(stale_ids) > args.recheck_limit:
                 print(
-                    f"Пропавших онгоингов {len(stale_ids)}, проверяю первые "
+                    f"Пропавших онгоингов {len(stale_ids)}, проверяю случайные "
                     f"{args.recheck_limit} (--recheck-limit)."
                 )
-                stale_ids = stale_ids[: args.recheck_limit]
+                # случайная выборка: «вечно недоступные» записи не занимают весь лимит
+                stale_ids = random.sample(stale_ids, args.recheck_limit)
             print(f"Проверяю тайтлы, пропавшие из онгоингов: {len(stale_ids)}")
             for kodik_id in stale_ids:
                 try:

@@ -118,3 +118,53 @@ def test_reload_keeps_version_poster(db, tmp_path):
     import_records(tmp_path, [r])  # load пересоздаёт версии
     db.execute("SELECT DISTINCT version_poster_id FROM _content_v")
     assert db.fetchall() == [(1,)]
+
+
+def test_main_fallback_repair_and_s3_outage(db, tmp_path, monkeypatch, downloads):
+    from botocore.exceptions import ClientError, EndpointConnectionError
+
+    class S3(FakeS3):
+        down = False
+
+        def head_bucket(self, **kw):
+            pass
+
+        def head_object(self, Bucket, Key):
+            if Key not in self.puts:
+                raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+
+        def put_object(self, **kw):
+            if self.down:
+                raise EndpointConnectionError(endpoint_url="http://s3")
+            super().put_object(**kw)
+
+    s3 = S3()
+    monkeypatch.setattr(posters.s3_client, "build_client", lambda cfg: s3)
+    monkeypatch.setattr(posters.S3Config, "from_env", classmethod(lambda cls: CFG))
+
+    def download(url, **kw):
+        if "dead" in url:
+            raise ValueError("404")
+        return b"img", "image/jpeg", 100, 150
+
+    monkeypatch.setattr(posters, "download_image", download)
+    r = rec("Show", "m-1", "http://img/dead.jpg")
+    r["posterFallbackUrls"] = ["http://img/spare.jpg"]
+    import_records(tmp_path, [r])
+    path = str(tmp_path / "k.json")
+
+    s3.down = True
+    with pytest.raises(SystemExit):
+        posters.main([path])
+    s3.down = False
+    posters.main([path])
+    assert s3.puts == ["show.jpg"]
+
+    s3.puts.clear()  # файл пропал из хранилища
+    posters.main([path, "--repair"])
+    assert s3.puts == ["show.jpg"]
+    posters.main([path, "--refresh"])
+    assert s3.puts == ["show.jpg", "show.jpg"]
+    db.connection.commit()
+    db.execute("SELECT count(*) FROM media")
+    assert db.fetchone()[0] == 1

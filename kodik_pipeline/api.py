@@ -15,6 +15,7 @@ Kodik API client.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import time
@@ -55,6 +56,8 @@ def _request_url(url: str, timeout: int | None = None, retries: int | None = Non
                 payload = json.loads(response.read().decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("Kodik API вернул не JSON object")
+            if payload.get("error"):  # ошибка с HTTP 200 не должна выглядеть как «0 записей»
+                raise RuntimeError(f"Kodik API: {payload['error']}")
             return payload
         except urllib.error.HTTPError as exc:
             body = ""
@@ -75,7 +78,7 @@ def _request_url(url: str, timeout: int | None = None, retries: int | None = Non
             retry_wait = min(30, retry_wait)
             print(f"  API HTTP {exc.code}; повтор через {retry_wait:g}с...")
             time.sleep(retry_wait)
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             last_error = exc
             if attempt == retries:
                 break
@@ -284,6 +287,7 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
         "releaseYear": md.get("year") or item.get("year"),
         "rating": _rating(md),
         "posterUrl": md.get("anime_poster_url") or md.get("poster_url"),
+        "posterFallbackUrls": [md["poster_url"]] if md.get("anime_poster_url") and md.get("poster_url") else [],
         "shikimoriId": item.get("shikimori_id") or md.get("shikimori_id"),
         "kinopoiskId": item.get("kinopoisk_id") or md.get("kinopoisk_id"),
         "imdbId": item.get("imdb_id") or md.get("imdb_id"),

@@ -67,7 +67,11 @@ def load_command(args) -> None:
 
 def posters_command(args) -> None:
     from kodik_pipeline.posters import main as posters_main
-    posters_main([args.data, "--timeout", str(args.timeout), "--retries", str(args.retries), "--max-bytes", str(args.max_bytes)])
+    argv = [args.data, "--timeout", str(args.timeout), "--retries", str(args.retries),
+            "--max-bytes", str(args.max_bytes), "--workers", str(args.workers)]
+    argv += ["--refresh"] if args.refresh else []
+    argv += ["--repair"] if args.repair else []
+    posters_main(argv)
 
 
 def sync_command(args) -> None:
@@ -235,6 +239,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=int, default=15)
     p.add_argument("--retries", type=int, default=2)
     p.add_argument("--max-bytes", type=int, default=10 * 1024 * 1024)
+    p.add_argument("--workers", type=int, default=4, help="параллельных скачиваний (1..16)")
+    p.add_argument("--refresh", action="store_true", help="заново скачать картинки, загруженные пайплайном")
+    p.add_argument("--repair", action="store_true", help="перезалить те, чьих файлов нет в S3")
     p.set_defaults(func=posters_command)
 
     sub.add_parser("check-s3", help="проверить S3/MinIO").set_defaults(func=check_s3_command)

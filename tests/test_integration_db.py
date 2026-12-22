@@ -165,6 +165,7 @@ def test_load_skips_broken_record_but_keeps_others(db, monkeypatch, tmp_path):
 
 
 def test_advisory_lock_blocks_concurrent_writer(db, monkeypatch, tmp_path):
+    monkeypatch.setenv("PIPELINE_LOCK_WAIT", "0")  # не ждать освобождения блокировки
     other = psycopg2.connect(URL)
     try:
         cur = other.cursor()

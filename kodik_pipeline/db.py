@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -43,9 +45,28 @@ def table_columns(cur, table_name: str) -> set[str]:
     return {row[0] for row in cur.fetchall()}
 
 
-def try_advisory_lock(cur, name: str = "kodik-pipeline-write") -> bool:
+def try_advisory_lock(cur, name: str = "kodik-pipeline-write", *, wait: float | None = None) -> bool:
     """Транзакционный advisory-lock: не даёт двум записывающим задачам
     (sync/load и update-ongoing) работать одновременно. Снимается сам при
-    commit/rollback. False — блокировку держит другая задача."""
-    cur.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s))", (name,))
-    return bool(cur.fetchone()[0])
+    commit/rollback.
+
+    Если блокировка занята, ждём до wait секунд (по умолчанию
+    PIPELINE_LOCK_WAIT, 300), чтобы запуски по расписанию не пропадали.
+    False — так и не освободилась."""
+    if wait is None:
+        try:
+            wait = float(os.environ.get("PIPELINE_LOCK_WAIT", "").strip() or 300)
+        except ValueError:
+            wait = 300.0
+    deadline = time.monotonic() + wait
+    announced = False
+    while True:
+        cur.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s))", (name,))
+        if cur.fetchone()[0]:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        if not announced:
+            print(f"Другая задача пишет в БД — жду до {wait:g} с...")
+            announced = True
+        time.sleep(5)

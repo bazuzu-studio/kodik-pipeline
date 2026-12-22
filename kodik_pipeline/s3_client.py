@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import boto3
 from botocore.client import BaseClient
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from .config import S3Config
 
@@ -26,7 +26,14 @@ def build_client(cfg: S3Config) -> BaseClient:
         aws_access_key_id=cfg.access_key,
         aws_secret_access_key=cfg.secret_key,
         region_name=cfg.region,
-        config=Config(s3={"addressing_style": "path"}, signature_version="s3v4"),
+        config=Config(
+            s3={"addressing_style": "path"},
+            signature_version="s3v4",
+            connect_timeout=10,
+            read_timeout=30,
+            retries={"max_attempts": 4, "mode": "standard"},
+            max_pool_connections=32,
+        ),
     )
 
 
@@ -42,11 +49,14 @@ def check_connection(cfg: S3Config) -> None:
     except ClientError as e:
         code = e.response.get("Error", {}).get("Code", "")
         print(f"ОШИБКА подключения к бакету '{cfg.bucket}': {code} — {e}")
+    except BotoCoreError as e:
+        print(f"ОШИБКА: S3 недоступен ({e}). Проверьте S3_ENDPOINT.")
+        return
 
     try:
         resp = client.list_buckets()
         print("\nБакеты, видимые с текущими ключами:")
         for b in resp["Buckets"]:
             print(f"  {b['Name']}")
-    except ClientError as e:
+    except (ClientError, BotoCoreError) as e:
         print(f"Не удалось получить список бакетов: {e}")

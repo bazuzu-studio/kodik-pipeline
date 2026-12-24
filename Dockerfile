@@ -7,11 +7,15 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-COPY requirements.txt ./
-RUN pip install -r requirements.txt
+COPY pyproject.toml uv.lock ./
+RUN pip install "uv>=0.5,<1" \
+    && uv export --frozen --no-dev --no-emit-project -o /tmp/requirements.txt \
+    && pip install -r /tmp/requirements.txt
 
-COPY pipeline.py fetch_kodik.py genres.json voiceovers.json ./
-COPY kodik_pipeline ./kodik_pipeline
+COPY pipeline.py genres.json voiceovers.json ./
+COPY config ./config
+COPY src ./src
+ENV PYTHONPATH=/app/src:/app
 
 # data/ — том с kodik.json; unmapped_genres.json пишется в рабочую папку
 RUN useradd --create-home --uid 1000 app \

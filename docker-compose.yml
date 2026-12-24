@@ -28,7 +28,6 @@ services:
       KODIK_TIMEOUT: ${KODIK_TIMEOUT:-60}
       KODIK_RETRIES: ${KODIK_RETRIES:-5}
 
-      PIPELINE_LOCK_WAIT: ${PIPELINE_LOCK_WAIT:-300}
       RELEASE_STATUS_COLUMN: ${RELEASE_STATUS_COLUMN:-release_status}
 
       # Сброс кэша сайта после load / update-ongoing (иначе новое появится через ~60 с).

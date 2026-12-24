@@ -13,5 +13,3 @@ data
 unmapped_genres.json
 genres_dropped.json
 README.md
-requirements-dev.txt
-pyproject.toml

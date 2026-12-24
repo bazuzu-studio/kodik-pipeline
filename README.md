@@ -91,8 +91,8 @@ Id **не угадываются**: если в Kodik несколько озв�
 
 ## Что нового (v2.4) — сезоны и франшизы без дублей
 
-- **Нет дублей сезонов.** Раньше сезон искался по `(content_id, season_number)`; номера франшизы пересчитываются при каждом `fetch`, и сезон с новым номером не находился — создавалась вторая строка `seasons` с теми же сериями. Теперь (`kodik_pipeline/seasons.py`) сезон, у которого сменился номер, **получает новый номер**, а не новую строку; точные дубли (тот же номер) объединяются, а строки, все серии которых уже есть в основном сезоне записи из одного сезона, удаляются. Строки с уникальными сериями никогда не удаляются — только попадают в отчёт.
-- **Части сезонов** (`kodik_pipeline/franchise.py`). «Часть 2», «Part 2», «Cour 2» в названии → тот же номер сезона, что у предыдущей записи (Сезон 3 · Часть 1 / Часть 2), а не новый сезон. Если в названиях есть явный номер сезона («2 сезон», «Season 3»), части склеиваются только при совпадении номеров. К названию сезона дописывается «Часть N», если её нет в названии (так её видит сайт). У тайтла `title_en`/`slug` получают суффикс `S3` / `S3 Part 2` (`-s3-p2`).
+- **Нет дублей сезонов.** Раньше сезон искался по `(content_id, season_number)`; номера франшизы пересчитываются при каждом `fetch`, и сезон с новым номером не находился — создавалась вторая строка `seasons` с теми же сериями. Теперь (`src/pipeline/infrastructure/database/repositories/seasons.py`) сезон, у которого сменился номер, **получает новый номер**, а не новую строку; точные дубли (тот же номер) объединяются, а строки, все серии которых уже есть в основном сезоне записи из одного сезона, удаляются. Строки с уникальными сериями никогда не удаляются — только попадают в отчёт.
+- **Части сезонов** (`src/pipeline/domain/franchise.py`). «Часть 2», «Part 2», «Cour 2» в названии → тот же номер сезона, что у предыдущей записи (Сезон 3 · Часть 1 / Часть 2), а не новый сезон. Если в названиях есть явный номер сезона («2 сезон», «Season 3»), части склеиваются только при совпадении номеров. К названию сезона дописывается «Часть N», если её нет в названии (так её видит сайт). У тайтла `title_en`/`slug` получают суффикс `S3` / `S3 Part 2` (`-s3-p2`).
 - **Исправлена нумерация франшизы.** `shikimori_id` сортировался как строка (`9999` после `10000`); запись Kodik с несколькими сезонами получала номера только у первого сезона, из-за чего сезон «0» (спецвыпуски) сливался с первым, а следующая запись франшизы получала повторяющийся «Сезон 2». Теперь номера сквозные по всей франшизе, сезон «0» остаётся нулевым.
 - **Одинаковый `shikimori_id` = один сезон.** Из дублей остаётся запись с большим числом серий (затем свежее обновление); остальные пропускаются с предупреждением. Если Kodik выдал новый `id` для уже загруженного сезона, `load` находит тайтл по `shikimori_id` и обновляет его, а не создаёт второй.
 - **Защита от неполной выдачи.** Номера сезонов существующих записей меняются, только если в данных есть вся франшиза из БД. При `--max-pages` или пропавшем у Kodik сезоне записи переиспользуются, но не перенумеровываются (в логе предупреждение).
@@ -124,7 +124,7 @@ python pipeline.py fix-seasons
 - **Защита от параллельных запусков**: `sync`/`load` и `update-ongoing` берут advisory-lock в Postgres — две записывающие задачи одновременно не работают (вторая честно пропускает запуск).
 - **`load` больше не падает целиком из-за одной записи**: каждая запись в своём `SAVEPOINT`, битые попадают в отчёт, остальные сохраняются; код возврата 1, чтобы сбой был виден в Dokploy Schedules.
 - **`fetch` безопаснее**: запись JSON атомарная (tmp + rename), пустой ответ API не затирает прошлый `data/kodik.json`.
-- `fetch_kodik.py` стал тонкой обёрткой над `pipeline.py fetch` (раньше дублировал код); у `sync` появились все API-опции `fetch`.
+- У `sync` появились все API-опции `fetch`.
 - Исправлены два падавших теста; добавлены тесты на онгоинги и интеграционные тесты на реальном Postgres (см. «Тесты»).
 - Убраны устаревшие упоминания старых скриптов (`merge_kodik_sources.py`, `movies.json` и т.д.) из докстрингов.
 
@@ -136,7 +136,7 @@ cp .env.example .env
 python -m venv .venv
 # Windows: .venv\\Scripts\\activate
 # Linux/macOS: source .venv/bin/activate
-pip install -r requirements-dev.txt
+uv sync
 pytest
 ```
 
@@ -302,18 +302,10 @@ RELEASE_STATUS_COLUMN=release_status   # необязательно
 python pipeline.py posters --data data/kodik.json
 ```
 
-Повторный запуск скачивает только недостающее: тайтлы с картинкой пропускаются. Параллельность — `--workers` (по умолчанию 4).
-
-```bash
-python pipeline.py posters --repair   # перезалить файлы, пропавшие из S3/MinIO
-python pipeline.py posters --refresh  # заново скачать всё, что загрузил пайплайн
-```
-
-Картинки, выбранные в админке вручную, не меняются (кроме файлов с именем по шаблону пайплайна `<slug>.<ext>`). При `--refresh` URL остаётся прежним, поэтому браузер или CDN могут какое-то время показывать старый файл.
-
 Дополнительные ограничения:
 
 ```bash
+python pipeline.py posters --data data/kodik.json --workers 16
 python pipeline.py posters --data data/kodik.json --timeout 20 --retries 3 --max-bytes 10485760
 ```
 
@@ -340,3 +332,49 @@ TEST_DATABASE_URL=postgres://user:pass@127.0.0.1:5432/test_db pytest -q
 ```
 
 ⚠ Эти тесты **очищают** таблицы Payload (`TRUNCATE`) — используйте только отдельную тестовую БД. Схему они не меняют.
+
+## Структура
+
+```
+config/                     настройки из окружения
+src/pipeline/
+  domain/                   чистая логика без БД и сети
+  application/use_cases/    по файлу на команду
+  infrastructure/
+    providers/kodik/        client (HTTP), mapper (формат), adapter (сценарии)
+    providers/anilist/
+    database/               соединение и repositories (SQL)
+    http/  storage/         картинки, сброс кэша, S3, JSON
+  cli/                      парсер и команды
+tests/unit, tests/integration, tests/fixtures/schema.sql
+```
+
+`python pipeline.py <команда>` работает как раньше. Интеграционные тесты:
+`psql "$TEST_DATABASE_URL" -f tests/fixtures/schema.sql` (только пустая тестовая БД: схема удаляется),
+затем `uv run pytest`.
+
+
+## Media pipeline (staged)
+
+The `posters` command is split into independently repeatable stages. The first run creates the `pipeline_media_assets` registry table automatically; no Payload collection changes are required.
+
+```bash
+# Read data/kodik.json and register desired poster/backdrop jobs
+python pipeline.py posters --stage discover
+# Download, validate with Pillow, hash (SHA-256), and upload to S3
+python pipeline.py posters --stage download
+# Create Payload media rows for successfully uploaded objects
+python pipeline.py posters --stage register
+# Link poster/backdrop to content and _content_v (plus SEO image)
+python pipeline.py posters --stage link
+# Retry only failed downloads
+python pipeline.py posters --stage retry
+# Inspect status counts
+python pipeline.py posters --stage audit
+# Run all stages in sequence
+python pipeline.py posters --stage all
+```
+
+Objects use content-addressed keys (`media/asset-<sha256>.<ext>`), so equal content is idempotent and slug collisions do not overwrite unrelated images. The registry tracks source URL, transfer state, attempts, last error, dimensions, hash and resulting `media_id`. Backdrops are linked only when `content.backdrop_id` is empty; existing editor-selected backgrounds are preserved. A failed DB registration can be retried: the deterministic S3 key is checked before uploading again.
+
+`Pillow` is mandatory for decoding and integrity verification; files that cannot be opened and verified are rejected. Direct source requests are followed by the configured public image proxy fallbacks in the downloader.

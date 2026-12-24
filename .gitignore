@@ -1,6 +1,6 @@
 # Secrets / local configuration
 .env
-.env.*.local
+.env.*
 !.env.example
 
 # Python

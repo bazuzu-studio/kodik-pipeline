@@ -18,16 +18,18 @@ from __future__ import annotations
 import os
 import urllib.error
 import urllib.request
+from pipeline.infrastructure.console import log
+from pipeline.domain.report import current
 
 
 def notify_frontend(*, timeout: float = 10.0) -> bool:
     base = os.environ.get("REVALIDATE_URL", "").strip().rstrip("/")
     secret = os.environ.get("REVALIDATE_SECRET", "").strip()
     if not base or not secret:
-        print("Сброс кэша сайта пропущен: REVALIDATE_URL / REVALIDATE_SECRET не заданы.")
+        log.info("Сброс кэша сайта пропущен: REVALIDATE_URL / REVALIDATE_SECRET не заданы.")
         return False
     if not base.startswith(("http://", "https://")):
-        print(f"Сброс кэша сайта пропущен: REVALIDATE_URL должен начинаться с http(s)://, получено {base!r}")
+        log.warning(f"Сброс кэша сайта пропущен: REVALIDATE_URL должен начинаться с http(s)://, получено {base!r}")
         return False
 
     request = urllib.request.Request(
@@ -40,11 +42,12 @@ def notify_frontend(*, timeout: float = 10.0) -> bool:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 (схема проверена выше)
             ok = 200 <= response.status < 300
     except urllib.error.HTTPError as exc:
-        print(f"Сброс кэша сайта: сайт ответил {exc.code} (проверьте REVALIDATE_SECRET).")
+        log.warning(f"Сброс кэша сайта: сайт ответил {exc.code} (проверьте REVALIDATE_SECRET).")
         return False
     except (urllib.error.URLError, OSError) as exc:
-        print(f"Сброс кэша сайта: сайт недоступен ({exc}).")
+        log.warning(f"Сброс кэша сайта: сайт недоступен ({exc}).")
         return False
 
-    print("Кэш сайта сброшен." if ok else "Сброс кэша сайта: неожиданный ответ.")
+    log.log(20 if ok else 30, "Кэш сайта сброшен." if ok else "Сброс кэша сайта: неожиданный ответ.")
+    current().metric("кэш сайта", "сброшен" if ok else "не сброшен")
     return ok

@@ -214,11 +214,75 @@ python pipeline.py sync-dubs
 python pipeline.py sync-schedule
 python pipeline.py check-s3
 python pipeline.py revalidate
+python pipeline.py check
 ```
 
 По умолчанию JSON сохраняется в `data/kodik.json`.
 
 `sync` выполняет только `fetch → load`. Постеры остаются отдельным шагом, чтобы временный сбой S3 не мешал импорту каталога.
+
+## Вывод команд и отчёты
+
+Все команды пишут логи в едином формате (rich): в терминале — цвета и прогресс-бары (скорость, ETA), в Dokploy Schedules и файлах — обычный текст и строка прогресса раз в 10 секунд. В конце — таблица «создано / обновлено / пропущено / ошибки / длительность», крупнейшие пропуски и ошибки по типам.
+
+`--report-json PATH` есть у каждой команды:
+
+```bash
+python pipeline.py sync-dubs --by-title --report-json data/reports/sync-dubs.json
+```
+
+```json
+{
+  "command": "sync-dubs", "status": "ok", "exit_code": 0, "dry_run": false,
+  "duration_seconds": 12.4,
+  "totals": {"created": 3, "updated": 1, "skipped": 2, "errors": 0},
+  "metrics": {"источников создано": 3},
+  "top_skips": [{"title": "…", "reason": "тайтла нет в БД", "weight": 24}],
+  "errors_by_type": []
+}
+```
+
+`status`: `ok`; `errors` — были ошибки, но код возврата 0 (`posters`, `check-s3`); `failed` — код возврата не 0; `locked` — запуск (или его часть) пропущен из-за advisory-lock. Коды возврата те же, что раньше, поэтому для алертов смотрите и `status`, и `totals.errors`. Файл перезаписывается при каждом запуске.
+
+## Проверка БД — `check`
+
+```bash
+python pipeline.py check                          # все секции, только Postgres
+python pipeline.py check --section content seasons
+python pipeline.py check --s3                     # плюс сверка с бакетом
+python pipeline.py check --json > check.json
+python pipeline.py check --days 30 --report-json data/reports/check.json
+```
+
+| Флаг | Значение |
+| --- | --- |
+| `--section` | `content`, `seasons`, `episodes`, `voiceovers` (`dubs`), `users`, `media` (`s3`), `schedule`, `health`; `--section s3` включает сверку с бакетом |
+| `--json` | JSON в stdout (логи уходят в stderr) |
+| `--days N` | окно для «за последние N дней», по умолчанию 7 |
+| `--s3` | читать бакет; нужны переменные `S3_*` |
+| `--state`, `--genres`, `--voiceovers` | пути к `schedule-state.json` и справочникам |
+
+Код возврата: `0` — `OK` или только `WARNINGS`; `1` — есть хотя бы один `ERROR` (или не удалось подключиться). С `--section` проверяются только выбранные секции; `health` всегда проверяет всё.
+
+- **ERROR:** битые ссылки (episode→season, season→content, content→media, источник→серия/озвучка, жанры), дубли `kodik_id`, сезонов и серий, пустые `type`/`title_en`/`slug`, `media` без файла в бакете, недоступный бакет, не выполнившаяся секция.
+- **WARNING:** всё остальное (нет постера или SEO, серии без ссылки, дубли `shikimori_id`, объекты-сироты, `failed` в posters и т.п.).
+
+Соединение read-only, каждый запрос — отдельная короткая транзакция (цифры разных секций могут относиться к чуть разным моментам). Примеры вывода: [docs/check-examples.md](docs/check-examples.md).
+
+### Крон в Dokploy
+
+**Schedules** → Compose, Service Name `kodik-pipeline`:
+
+| Задача | Команда | Cron |
+| --- | --- | --- |
+| Проверка БД | `python pipeline.py check --report-json data/reports/check.json` | `45 5 * * *` |
+| Проверка с бакетом | `python pipeline.py check --s3 --report-json data/reports/check-s3.json` | `15 6 * * 0` |
+
+Упавшая задача будет отмечена ошибкой в истории запусков. Если нужно уведомление, добавьте `ALERT_WEBHOOK_URL` в Environment и в `environment:` файла `docker-compose.yml` и используйте такую команду (формат тела подходит для Slack; для Discord замените ключ `text` на `content`):
+
+```sh
+python pipeline.py check || { python -c 'import os,json,urllib.request as u; u.urlopen(u.Request(os.environ["ALERT_WEBHOOK_URL"], json.dumps({"text":"kodik check: ERRORS"}).encode(), {"Content-Type":"application/json","User-Agent":"kodik-pipeline"}), timeout=10)'; exit 1; }
+```
 
 ## Обновление онгоингов (`update-ongoing`)
 

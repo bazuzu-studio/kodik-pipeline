@@ -78,6 +78,9 @@ from pipeline.application.use_cases.update_content import touch_content
 from pipeline.infrastructure.http.revalidate import notify_frontend
 from pipeline.domain.release_status import is_ongoing
 from pipeline.infrastructure.database.repositories.release_status import detect_status_support
+from pipeline.infrastructure.console import log, progress
+from pipeline.domain.report import current
+from pipeline.infrastructure.database.connection import LockBusy
 
 TABLE = "episode_sources"
 REQUIRED_COLUMNS = {"episode_id", "voiceover_id", "player_link"}
@@ -249,7 +252,7 @@ def fetch_records(
 
     kept, skipped = franchise.drop_duplicate_records(list(found.values()))
     for message in skipped:
-        print(f"    [WARN] {message}")
+        log.warning("%s", message)
     return kept
 
 
@@ -491,8 +494,10 @@ def sync_record(
 ) -> None:
     shikimori_id = str(rec.get("shikimoriId") or "").strip()
     content_id = content_index.get(shikimori_id) if shikimori_id else None
+    label = rec.get("titleRu") or rec.get("titleEn") or rec.get("kodikId")
     if content_id is None:
         stats.no_content += 1
+        current().skip(label, "тайтла нет в БД", dub_summary(rec)[2])
         return
 
     rec_seasons = rec.get("seasons") or []
@@ -505,17 +510,23 @@ def sync_record(
     pairs = pair_seasons(cur.fetchall(), rec_seasons)
     if not pairs:
         stats.ambiguous += 1
+        current().skip(label, "сезоны не сопоставляются", dub_summary(rec)[2])
         return
     stamp = stamp_new(features, rec)
     cap = aired_cap(rec)
     new_episodes_before = stats.episodes_created + stats.episodes_linked
     created_before = stats.created
+    lost_before = (stats.no_episode, stats.far_episodes)
     for season_id, season in pairs:
         sync_season_sources(
             cur, columns, voiceover_id, season_id, season, stats,
             create_episodes=create_episodes, max_ahead=max_ahead,
             features=features, stamp=stamp, cap=cap,
         )
+    for count, reason in ((stats.no_episode - lost_before[0], "серии нет в БД"),
+                          (stats.far_episodes - lost_before[1], "номер серии слишком далеко")):
+        if count:
+            current().skip(label, reason, count)
     if features.title_dubs:
         save_dub_summary(cur, content_id, voiceover_id, rec)
     new_episode = stats.episodes_created + stats.episodes_linked > new_episodes_before
@@ -549,7 +560,8 @@ def write_records(
             cur.execute("ROLLBACK TO SAVEPOINT src")
             label = rec.get("titleEn") or rec.get("kodikId")
             failed.append(f"{label}: {exc}")
-            print(f"    [ERR] {label}: {exc}")
+            current().error(exc, label)
+            log.error("%s: %s", label, exc)
             continue
         cur.execute("RELEASE SAVEPOINT src")
         stats.add(record_stats)
@@ -614,55 +626,58 @@ def run_by_title(
     max_titles = getattr(args, "max_titles", None)
     if max_titles:
         shikimori_ids = shikimori_ids[:max_titles]
-    print(f"Онгоингов в БД: {len(shikimori_ids)}; запрос Kodik — по одному на тайтл")
+    log.info(f"Онгоингов в БД: {len(shikimori_ids)}; запрос Kodik — по одному на тайтл")
 
     total = SourceStats()
     failed: list[str] = []
     changed = False
     delay = args.delay if args.delay is not None else kodik_delay()
 
-    for start in range(0, len(shikimori_ids), TITLE_CHUNK):
-        chunk = shikimori_ids[start:start + TITLE_CHUNK]
+    with progress("sync-dubs: тайтлы", len(shikimori_ids)) as bar:
+        for start in range(0, len(shikimori_ids), TITLE_CHUNK):
+            chunk = shikimori_ids[start:start + TITLE_CHUNK]
 
-        # 1. Сеть — до открытия транзакции.
-        fetched: list[tuple[str, list[tuple[Target, dict[str, Any]]]]] = []
-        for shikimori_id in chunk:
-            try:
-                records = api.fetch_by_shikimori_id(shikimori_id, token=token)
-            except RuntimeError as exc:
-                failed.append(f"shikimori {shikimori_id}: {exc}")
-                print(f"  [ERR] shikimori {shikimori_id}: {exc}")
-                continue
-            fetched.append((shikimori_id, pick_dub_records(records, targets)))
-            if delay:
-                time.sleep(delay)
+            # 1. Сеть — до открытия транзакции.
+            fetched: list[tuple[str, list[tuple[Target, dict[str, Any]]]]] = []
+            for shikimori_id in chunk:
+                bar.advance()
+                try:
+                    records = api.fetch_by_shikimori_id(shikimori_id, token=token)
+                except RuntimeError as exc:
+                    failed.append(f"shikimori {shikimori_id}: {exc}")
+                    current().error(exc, f"shikimori {shikimori_id}")
+                    log.error("shikimori %s: %s", shikimori_id, exc)
+                    continue
+                fetched.append((shikimori_id, pick_dub_records(records, targets)))
+                if delay:
+                    time.sleep(delay)
 
-        # 2. Запись куска одной транзакцией, каждая озвучка тайтла — в своём SAVEPOINT.
-        with transaction(url, dry_run=args.dry_run) as conn:
-            with conn.cursor() as cur:
-                if not try_advisory_lock(cur):
-                    raise SystemExit("Другая задача пайплайна уже пишет в БД — запуск пропущен, повторите позже.")
-                base = detect_features(cur, columns, full=getattr(args, "full", False))
-                content_index = load_content_index(cur)
-                for shikimori_id, dubs in fetched:
-                    for target, rec in dubs:
-                        features = replace(base, backfill=target.voiceover_id not in known_voiceovers)
-                        record_stats = SourceStats()
-                        cur.execute("SAVEPOINT src")
-                        try:
-                            sync_record(
-                                cur, columns, target.voiceover_id, rec, content_index, record_stats,
-                                create_episodes=create_episodes, max_ahead=max_ahead, features=features,
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            cur.execute("ROLLBACK TO SAVEPOINT src")
-                            failed.append(f"{target.title} / shikimori {shikimori_id}: {exc}")
-                            print(f"    [ERR] {target.title} / shikimori {shikimori_id}: {exc}")
-                            continue
-                        cur.execute("RELEASE SAVEPOINT src")
-                        total.add(record_stats)
-                        changed = changed or record_stats.changed()
-        print(f"  … обработано {min(start + TITLE_CHUNK, len(shikimori_ids))} из {len(shikimori_ids)}")
+            # 2. Запись куска одной транзакцией, каждая озвучка тайтла — в своём SAVEPOINT.
+            with transaction(url, dry_run=args.dry_run) as conn:
+                with conn.cursor() as cur:
+                    if not try_advisory_lock(cur):
+                        raise LockBusy("Другая задача пайплайна уже пишет в БД — запуск пропущен, повторите позже.")
+                    base = detect_features(cur, columns, full=getattr(args, "full", False))
+                    content_index = load_content_index(cur)
+                    for shikimori_id, dubs in fetched:
+                        for target, rec in dubs:
+                            features = replace(base, backfill=target.voiceover_id not in known_voiceovers)
+                            record_stats = SourceStats()
+                            cur.execute("SAVEPOINT src")
+                            try:
+                                sync_record(
+                                    cur, columns, target.voiceover_id, rec, content_index, record_stats,
+                                    create_episodes=create_episodes, max_ahead=max_ahead, features=features,
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                cur.execute("ROLLBACK TO SAVEPOINT src")
+                                failed.append(f"{target.title} / shikimori {shikimori_id}: {exc}")
+                                current().error(exc, f"{target.title} / shikimori {shikimori_id}")
+                                log.error("%s / shikimori %s: %s", target.title, shikimori_id, exc)
+                                continue
+                            cur.execute("RELEASE SAVEPOINT src")
+                            total.add(record_stats)
+                            changed = changed or record_stats.changed()
 
     if changed and not args.dry_run:
         notify_frontend()
@@ -671,18 +686,17 @@ def run_by_title(
 
 # ─── Команда ─────────────────────────────────────────────────────
 
-def print_summary(total: SourceStats, prefix: str = "") -> None:
-    print(f"\n{prefix}--- Сводка sync-dubs ---")
-    print(f"Серий создано по ссылкам других озвучек: {total.episodes_created}")
-    print(f"Серий без ссылки — ссылка проставлена: {total.episodes_linked}")
-    print(f"Источников создано: {total.created}")
-    print(f"Ссылок обновлено: {total.updated}")
-    print(f"Без изменений: {total.unchanged}")
-    print(f"Озвучек тайтлов без изменений (пропущены по title_dubs): {total.unchanged_dubs}")
-    print(f"Пропущено — тайтла нет в БД: {total.no_content}")
-    print(f"Пропущено — серии нет в БД (создание выключено): {total.no_episode}")
-    print(f"Пропущено — номер серии слишком далеко от существующих (--max-ahead / episodes_aired): {total.far_episodes}")
-    print(f"Пропущено — сезоны не сопоставляются однозначно: {total.ambiguous}")
+def report_totals(total: SourceStats) -> None:
+    report = current()
+    report.created = total.created + total.episodes_created
+    report.updated = total.updated + total.episodes_linked
+    for label, value in (("источников создано", total.created), ("ссылок обновлено", total.updated),
+                         ("серий создано", total.episodes_created), ("сериям проставлена ссылка", total.episodes_linked),
+                         ("без изменений", total.unchanged),
+                         ("пропущено по title_dubs (не менялись)", total.unchanged_dubs),
+                         ("тайтла нет в БД", total.no_content), ("сезоны неоднозначны", total.ambiguous),
+                         ("серии нет в БД", total.no_episode), ("номер серии слишком далеко", total.far_episodes)):
+        report.metric(label, value)
 
 
 def run(args: argparse.Namespace) -> None:
@@ -706,77 +720,79 @@ def run(args: argparse.Namespace) -> None:
     create_episodes = not getattr(args, "no_create_episodes", False)
     max_ahead = getattr(args, "max_ahead", DEFAULT_MAX_AHEAD)
 
-    prefix = "[DRY-RUN, изменения откатены] " if args.dry_run else ""
-    print(
+    log.info(
         f"Озвучек: {len(targets)}; first_seen_at: {'да' if base_features.first_seen else 'нет'}; "
         f"даты серий: {'да' if base_features.episode_dates else 'нет'}; "
         f"title_dubs: {'да' if base_features.title_dubs else 'нет'}"
     )
     if not base_features.first_seen:
-        print("  (колонок новой схемы нет — применяйте миграцию CMS 20261010_120000, чтобы копить даты появления)")
+        log.warning("(колонок новой схемы нет — применяйте миграцию CMS 20261010_120000, чтобы копить даты появления)")
 
     if getattr(args, "by_title", False):
         total, failed = run_by_title(
             args, token, url, targets, columns, known_voiceovers, create_episodes, max_ahead,
         )
-        print_summary(total, prefix)
+        report_totals(total)
         if failed:
-            print(f"Ошибок: {len(failed)}")
             raise SystemExit(f"sync-dubs завершён с ошибками ({len(failed)}).")
         return
 
     total = SourceStats()
     failed: list[str] = []
     skipped: list[str] = []
-    print(f"Озвучек к загрузке: {len(targets)}{' (только онгоинги)' if args.ongoing_only else ''}")
+    log.info(f"Озвучек к загрузке: {len(targets)}{' (только онгоинги)' if args.ongoing_only else ''}")
 
-    for target in targets:
-        print(f"\n▶ {target.title} (Kodik {target.kodik_id})")
-        try:
-            records = fetch_records(
-                token, target.kodik_id, limit=args.limit, delay=args.delay,
-                max_pages=args.max_pages, ongoing_only=args.ongoing_only,
+    with progress("sync-dubs: озвучки", len(targets)) as bar:
+        for target in targets:
+            bar.advance()
+            log.info("озвучка %s (Kodik %s)", target.title, target.kodik_id)
+            try:
+                records = fetch_records(
+                    token, target.kodik_id, limit=args.limit, delay=args.delay,
+                    max_pages=args.max_pages, ongoing_only=args.ongoing_only,
+                )
+            except RuntimeError as exc:
+                failed.append(f"{target.title}: {exc}")
+                current().error(exc, target.title)
+                log.error("%s: %s", target.title, exc)
+                continue
+            if not records:
+                log.info("Kodik не вернул сериалов для этой озвучки.")
+                continue
+
+            with transaction(url, dry_run=args.dry_run) as conn:
+                with conn.cursor() as cur:
+                    if not try_advisory_lock(cur):
+                        skipped.append(target.title)
+                        current().locked = True
+                        current().skip(target.title, "advisory lock занят", len(records))
+                        log.warning("Другая задача пайплайна пишет в БД — озвучка пропущена.")
+                        continue
+                    columns = require_sources_table(cur)
+                    features = replace(
+                        detect_features(cur, columns, full=getattr(args, "full", False)),
+                        backfill=target.voiceover_id not in voiceovers_with_sources(cur),
+                    )
+                    stats = write_records(
+                        cur, columns, target.voiceover_id, records, failed,
+                        create_episodes=create_episodes, max_ahead=max_ahead, features=features,
+                    )
+
+            total.add(stats)
+            log.info(
+                f"записей Kodik: {len(records)}; +{stats.created} новых, "
+                f"~{stats.updated} ссылок обновлено, без изменений {stats.unchanged}"
+                + (f"; новых серий: {stats.episodes_created}" if stats.episodes_created else "")
+                + (f"; пропущено по title_dubs: {stats.unchanged_dubs}" if stats.unchanged_dubs else "")
             )
-        except RuntimeError as exc:
-            failed.append(f"{target.title}: {exc}")
-            print(f"  [ERR] {exc}")
-            continue
-        if not records:
-            print("  Kodik не вернул сериалов для этой озвучки.")
-            continue
-
-        with transaction(url, dry_run=args.dry_run) as conn:
-            with conn.cursor() as cur:
-                if not try_advisory_lock(cur):
-                    skipped.append(target.title)
-                    print("  Другая задача пайплайна пишет в БД — озвучка пропущена.")
-                    continue
-                columns = require_sources_table(cur)
-                features = replace(
-                    detect_features(cur, columns, full=getattr(args, "full", False)),
-                    backfill=target.voiceover_id not in voiceovers_with_sources(cur),
-                )
-                stats = write_records(
-                    cur, columns, target.voiceover_id, records, failed,
-                    create_episodes=create_episodes, max_ahead=max_ahead, features=features,
-                )
-
-        total.add(stats)
-        print(
-            f"  записей Kodik: {len(records)}; +{stats.created} новых, "
-            f"~{stats.updated} ссылок обновлено, без изменений {stats.unchanged}"
-            + (f"; новых серий: {stats.episodes_created}" if stats.episodes_created else "")
-            + (f"; пропущено по title_dubs: {stats.unchanged_dubs}" if stats.unchanged_dubs else "")
-        )
 
     if total.changed() and not args.dry_run:
         notify_frontend()
 
-    print_summary(total, prefix)
+    report_totals(total)
     if skipped:
-        print(f"Пропущены из-за блокировки: {', '.join(skipped)}")
+        log.warning("Пропущены из-за блокировки: %s", ", ".join(skipped))
     if failed:
-        print(f"Ошибок: {len(failed)}")
         raise SystemExit(f"sync-dubs завершён с ошибками ({len(failed)}).")
     if skipped:
         raise SystemExit("sync-dubs: часть озвучек пропущена из-за блокировки — повторите запуск.")

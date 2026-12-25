@@ -1,5 +1,7 @@
 """Обработчики команд CLI."""
 from __future__ import annotations
+from pipeline.infrastructure.console import log
+from pipeline.domain.report import current
 
 DEFAULT_DATA = "data/kodik.json"
 
@@ -22,7 +24,11 @@ def fetch_command(args) -> None:
 
     out = getattr(args, "out", None) or getattr(args, "data", DEFAULT_DATA)
     save_json(out, records)
-    print(f"\nAPI -> {out}: {len(records)} записей")
+    log.info("API -> %s: %s записей", out, len(records))
+    if getattr(args, "command", "") == "sync":
+        current().metric("получено из API", len(records))  # создано/обновлено считает load
+    else:
+        current().created = len(records)
 
 
 def load_command(args) -> None:

@@ -8,6 +8,8 @@ from typing import Iterator
 import psycopg2
 from psycopg2.extensions import connection as PgConnection
 
+from pipeline.domain.report import current
+
 
 @contextmanager
 def transaction(database_url: str, *, dry_run: bool = False) -> Iterator[PgConnection]:
@@ -49,3 +51,22 @@ def try_advisory_lock(cur, name: str = "kodik-pipeline-write") -> bool:
     commit/rollback. False — блокировку держит другая задача."""
     cur.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s))", (name,))
     return bool(cur.fetchone()[0])
+
+
+class LockBusy(SystemExit):
+    """Advisory-lock занят другой задачей: тот же SystemExit (код 1), но отличимый в отчёте."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        current().locked = True
+
+
+@contextmanager
+def readonly(database_url: str) -> Iterator[PgConnection]:
+    """Read-only соединение в autocommit: каждый запрос — своя короткая транзакция."""
+    conn = psycopg2.connect(database_url, options="-c statement_timeout=60000")
+    try:
+        conn.set_session(readonly=True, autocommit=True)
+        yield conn
+    finally:
+        conn.close()

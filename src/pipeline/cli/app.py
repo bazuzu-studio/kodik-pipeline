@@ -13,6 +13,7 @@
     python pipeline.py posters          постеры -> S3/MinIO
     python pipeline.py check-s3         проверка S3/MinIO
     python pipeline.py revalidate       сбросить кэш сайта вручную
+    python pipeline.py check            сводка и проверка целостности БД (exit 1 при ошибках)
 
 `sync` = fetch API -> load в Postgres. Постеры запускаются отдельно, чтобы
 падение S3 не откатывало импорт каталога. `update-ongoing` не трогает
@@ -23,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 
+from pipeline.cli import runner
+from pipeline.cli.commands.check import add_check_parser
 from pipeline.cli.commands.catalog import (
     fetch_command,
     load_command,
@@ -184,9 +187,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "revalidate", help="сбросить кэш сайта (REVALIDATE_URL / REVALIDATE_SECRET)"
     ).set_defaults(func=revalidate_command)
+    add_check_parser(sub)
+    for command_parser in sub.choices.values():
+        command_parser.add_argument("--report-json", metavar="PATH", help="записать итоги запуска в JSON")
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    args.func(args)
+    runner.run(args)

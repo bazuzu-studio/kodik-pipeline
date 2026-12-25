@@ -18,6 +18,7 @@ from config.settings import S3Config, database_url
 from pipeline.infrastructure.database.connection import table_columns, transaction
 from pipeline.infrastructure.http.image_downloader import DEFAULT_MAX_BYTES, download_image
 from pipeline.infrastructure.database.repositories.seo import detect_seo_support, set_seo_image
+from pipeline.domain.report import current
 
 REGISTRY = "pipeline_media_assets"
 
@@ -142,6 +143,7 @@ def transfer_pending(*, s3, cfg: S3Config, workers: int = 4, timeout: int = 30, 
                     with conn.cursor() as cur:
                         cur.execute(f"UPDATE {REGISTRY} SET status='failed',attempts=attempts+1,last_error=%s,updated_at=now() WHERE content_id=%s AND kind=%s", (str(exc)[:4000],content_id,kind))
                 failed += 1
+                current().error(exc, f'{kind} content_id={content_id}')
                 if progress:
                     done = ok + failed
                     progress(done, total, ok, failed, time.monotonic() - started, f'{kind} content_id={content_id}: ERROR: {str(exc)[:180]}')

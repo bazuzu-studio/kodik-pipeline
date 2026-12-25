@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable
+from pipeline.infrastructure.console import log
 
 FETCH_SEASONS_SQL = """
 SELECT s.id, s.season_number, count(e.id)
@@ -269,7 +270,7 @@ def renumber_allowed(
         db_ids = {str(row[0]) if row[0] not in (None, "") else None for row in cur.fetchall()}
         cache[fid] = None not in db_ids and db_ids <= members.get(fid, set())
         if not cache[fid]:
-            print(
+            log.warning(
                 f"  [WARN] франшиза {fid}: в БД есть записи, которых нет в данных "
                 "(или без kodik_id) — номера сезонов существующих записей не меняются"
             )

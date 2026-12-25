@@ -49,6 +49,9 @@ from pipeline.infrastructure.database.connection import table_columns, transacti
 from pipeline.infrastructure.http.revalidate import notify_frontend
 from pipeline.domain.release_status import ONGOING
 from pipeline.infrastructure.database.repositories.release_status import detect_status_support
+from pipeline.infrastructure.console import log, progress
+from pipeline.domain.report import current
+from pipeline.infrastructure.database.connection import LockBusy
 
 DEFAULT_STATE = "data/schedule-state.json"
 CHUNK_SIZE = 50
@@ -283,82 +286,87 @@ def run(args: argparse.Namespace) -> None:
 
     totals = Totals(targets=len(targets))
     if not support.content:
-        print(
+        log.info(
             "Колонок content.next_episode_number / next_episode_at нет — «следующая серия» "
             "не сохраняется (добавьте поля в CMS: cms/ContentScheduleFields.ts)."
         )
     ongoing_count = sum(t.ongoing for t in targets)
-    print(f"К проверке: {len(targets)} (онгоингов: {ongoing_count})")
+    log.info(f"К проверке: {len(targets)} (онгоингов: {ongoing_count})")
 
     cache: dict[int, anilist.AnimeSchedule | None] = {}
     changed_any = False
     now_ts = int(time.time())
 
-    for start in range(0, len(targets), CHUNK_SIZE):
-        chunk = targets[start:start + CHUNK_SIZE]
+    with progress("sync-schedule: тайтлы", len(targets)) as bar:
+        for start in range(0, len(targets), CHUNK_SIZE):
+            chunk = targets[start:start + CHUNK_SIZE]
 
-        # 1. Сеть — до открытия транзакции.
-        fetched: list[tuple[Target, anilist.AnimeSchedule | None]] = []
-        for target in chunk:
-            if target.mal_id not in cache:
-                try:
-                    cache[target.mal_id] = anilist.fetch_schedule(target.mal_id)
-                except anilist.AniListError as exc:
-                    totals.errors.append(f"{target.label} (MAL {target.mal_id}): {exc}")
-                    print(f"  [ERR] {target.label}: {exc}")
-                    continue
-                if args.delay:
-                    time.sleep(args.delay)
-            fetched.append((target, cache[target.mal_id]))
-
-        # 2. Запись куска одной транзакцией, каждый тайтл — в своём SAVEPOINT.
-        checked_at = int(time.time())
-        with transaction(database_url(), dry_run=args.dry_run) as conn:
-            with conn.cursor() as cur:
-                if not try_advisory_lock(cur):
-                    raise SystemExit("Другая задача пайплайна уже пишет в БД — запуск пропущен.")
-                for target, schedule in fetched:
-                    state[str(target.mal_id)] = {"checkedAt": checked_at, "found": schedule is not None}
-                    if schedule is None:
-                        totals.not_found.append(f"{target.label} (MAL {target.mal_id})")
-                        continue
-                    totals.found += 1
-                    before = (totals.episodes_updated, totals.next_updated)
-                    cur.execute("SAVEPOINT sched")
+            # 1. Сеть — до открытия транзакции.
+            fetched: list[tuple[Target, anilist.AnimeSchedule | None]] = []
+            for target in chunk:
+                bar.advance()
+                if target.mal_id not in cache:
                     try:
-                        apply_schedule(
-                            cur, target, schedule, support, totals,
-                            now_ts=now_ts, overwrite=args.overwrite, has_updated_at=has_updated_at,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        cur.execute("ROLLBACK TO SAVEPOINT sched")
-                        totals.errors.append(f"{target.label}: {exc}")
-                        print(f"  [ERR] {target.label}: {exc}")
-                        state.pop(str(target.mal_id), None)
+                        cache[target.mal_id] = anilist.fetch_schedule(target.mal_id)
+                    except anilist.AniListError as exc:
+                        totals.errors.append(f"{target.label} (MAL {target.mal_id}): {exc}")
+                        current().error(exc, f"{target.label} (MAL {target.mal_id})")
+                        log.error("%s: %s", target.label, exc)
                         continue
-                    cur.execute("RELEASE SAVEPOINT sched")
-                    state[str(target.mal_id)]["missing"] = count_missing(cur, target.content_id)
-                    if (totals.episodes_updated, totals.next_updated) != before:
-                        changed_any = True
-                        print(f"  [OK] {target.label}: дат серий {totals.episodes_updated - before[0]}")
+                    if args.delay:
+                        time.sleep(args.delay)
+                fetched.append((target, cache[target.mal_id]))
 
-        if not args.dry_run:
-            save_state(args.state, state)  # после коммита куска
-        print(f"  … обработано {min(start + CHUNK_SIZE, len(targets))} из {len(targets)}")
+            # 2. Запись куска одной транзакцией, каждый тайтл — в своём SAVEPOINT.
+            checked_at = int(time.time())
+            with transaction(database_url(), dry_run=args.dry_run) as conn:
+                with conn.cursor() as cur:
+                    if not try_advisory_lock(cur):
+                        raise LockBusy("Другая задача пайплайна уже пишет в БД — запуск пропущен.")
+                    for target, schedule in fetched:
+                        previous = state.get(str(target.mal_id)) or {}
+                        state[str(target.mal_id)] = {"checkedAt": checked_at, "found": schedule is not None,
+                                                     "checks": int(previous.get("checks", 1 if previous else 0)) + 1}
+                        if schedule is None:
+                            totals.not_found.append(f"{target.label} (MAL {target.mal_id})")
+                            continue
+                        totals.found += 1
+                        before = (totals.episodes_updated, totals.next_updated)
+                        cur.execute("SAVEPOINT sched")
+                        try:
+                            apply_schedule(
+                                cur, target, schedule, support, totals,
+                                now_ts=now_ts, overwrite=args.overwrite, has_updated_at=has_updated_at,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            cur.execute("ROLLBACK TO SAVEPOINT sched")
+                            totals.errors.append(f"{target.label}: {exc}")
+                            current().error(exc, target.label)
+                            log.error("%s: %s", target.label, exc)
+                            state.pop(str(target.mal_id), None)
+                            continue
+                        cur.execute("RELEASE SAVEPOINT sched")
+                        state[str(target.mal_id)]["missing"] = count_missing(cur, target.content_id)
+                        if (totals.episodes_updated, totals.next_updated) != before:
+                            changed_any = True
+                            log.info("%s: дат серий %s", target.label, totals.episodes_updated - before[0])
+
+            if not args.dry_run:
+                save_state(args.state, state)  # после коммита куска
 
     if not args.dry_run and changed_any:
         notify_frontend()
 
-    prefix = "[DRY-RUN, изменения откатены, состояние не сохранено] " if args.dry_run else ""
-    print(f"\n{prefix}--- Сводка sync-schedule ---")
-    print(f"Тайтлов к проверке: {totals.targets}; найдено в AniList: {totals.found}")
-    print(f"Дат серий записано: {totals.episodes_updated}")
-    print(f"«Следующая серия» обновлена у тайтлов: {totals.next_updated}")
-    if totals.not_found:
-        shown = ", ".join(totals.not_found[:15])
-        more = f" … и ещё {len(totals.not_found) - 15}" if len(totals.not_found) > 15 else ""
-        print(f"Нет в AniList ({len(totals.not_found)}): {shown}{more}")
-    if totals.skipped_multi_season:
-        print(f"Пропущено (несколько сезонов в БД): {len(totals.skipped_multi_season)} — {', '.join(totals.skipped_multi_season[:10])}")
+    report = current()
+    report.updated = totals.episodes_updated + totals.next_updated
+    for target_label in totals.not_found:
+        report.skip(target_label, "нет в AniList")
+    for target_label in totals.skipped_multi_season:
+        report.skip(target_label, "несколько сезонов в БД")
+    for label, value in (("тайтлов к проверке", totals.targets), ("найдено в AniList", totals.found),
+                         ("дат серий записано", totals.episodes_updated),
+                         ("«следующая серия» обновлена", totals.next_updated)):
+        report.metric(label, value)
+
     if totals.errors:
         raise SystemExit(f"sync-schedule завершён с ошибками: {len(totals.errors)} (запустите ещё раз — состояние сохранено)")

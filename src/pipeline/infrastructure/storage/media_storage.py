@@ -11,6 +11,8 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from config.settings import S3Config
+from pipeline.infrastructure.console import log
+from pipeline.domain.report import current
 
 
 def build_client(cfg: S3Config, max_connections: int = 10) -> BaseClient:
@@ -35,18 +37,19 @@ def check_connection(cfg: S3Config) -> None:
     видимых с этими ключами — полезно для диагностики опечаток в имени бакета."""
     client = build_client(cfg)
 
-    print("Проверка подключения к S3...")
+    log.info("Проверка подключения к S3...")
     try:
         client.head_bucket(Bucket=cfg.bucket)
-        print(f"OK: бакет '{cfg.bucket}' доступен")
+        log.info(f"OK: бакет '{cfg.bucket}' доступен")
     except ClientError as e:
         code = e.response.get("Error", {}).get("Code", "")
-        print(f"ОШИБКА подключения к бакету '{cfg.bucket}': {code} — {e}")
+        log.error(f"Нет доступа к бакету '{cfg.bucket}': {code} — {e}")
+        current().error(e, cfg.bucket)
 
     try:
         resp = client.list_buckets()
-        print("\nБакеты, видимые с текущими ключами:")
+        log.info("Бакеты, видимые с текущими ключами:")
         for b in resp["Buckets"]:
-            print(f"  {b['Name']}")
+            log.info(f"  {b['Name']}")
     except ClientError as e:
-        print(f"Не удалось получить список бакетов: {e}")
+        log.warning(f"Не удалось получить список бакетов: {e}")

@@ -10,6 +10,8 @@ from pipeline.domain.release_status import is_ongoing
 
 from . import client
 from .mapper import normalize_item
+from pipeline.infrastructure.console import log
+from pipeline.domain.report import current
 
 # Kodik фильтрует статус разными полями: anime_status — аниме,
 # all_status — остальные сериалы. Запрашиваем оба и дополнительно
@@ -47,7 +49,8 @@ def fetch_normalized(
     # (больше серий, свежее обновление), иначе он попал бы в БД дважды.
     result, skipped_dupes = franchise.drop_duplicate_records(result)
     for message in skipped_dupes:
-        print(f"  [WARN] {message}")
+        log.warning("%s", message)
+        current().skip(message, "дубль записи Kodik")
 
     # Один и тот же тайтл у Kodik может иметь отдельную запись на каждый сезон
     # (и на каждую «часть»). Группируем только по точному kinopoisk_id/imdb_id.
@@ -77,7 +80,8 @@ def fetch_normalized(
 
         kept, skipped = franchise.drop_duplicate_records(items)
         for message in skipped:
-            print(f"  [WARN] франшиза {franchise_id}: {message}")
+            log.warning("франшиза %s: %s", franchise_id, message)
+            current().skip(message, "дубль записи Kodik")
         items[:] = kept
 
         if len(items) == 1:
@@ -137,7 +141,7 @@ def fetch_ongoing(
     """
     found: dict[str, dict[str, Any]] = {}
     for field in ONGOING_FILTER_FIELDS:
-        print(f"Онгоинги: запрос с {field}=ongoing")
+        log.info("Онгоинги: запрос с %s=ongoing", field)
         for item in client.iter_items(
             token=token,
             translation_id=translation_id,

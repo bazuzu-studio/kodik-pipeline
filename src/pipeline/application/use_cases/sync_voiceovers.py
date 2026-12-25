@@ -36,6 +36,9 @@ from config.settings import database_url
 from pipeline.infrastructure.database.connection import table_columns, transaction, try_advisory_lock
 from pipeline.infrastructure.storage.json_files import load_json
 from pipeline.domain.text import slugify
+from pipeline.infrastructure.console import log
+from pipeline.domain.report import current
+from pipeline.infrastructure.database.connection import LockBusy
 
 DEFAULT_FILE = "voiceovers.json"
 TABLE = "voiceovers"
@@ -187,7 +190,7 @@ def run(args: argparse.Namespace) -> None:
     with transaction(database_url(), dry_run=args.dry_run) as conn:
         with conn.cursor() as cur:
             if not try_advisory_lock(cur):
-                raise SystemExit("Другая задача пайплайна уже пишет в БД — запуск пропущен.")
+                raise LockBusy("Другая задача пайплайна уже пишет в БД — запуск пропущен.")
             # Sequence не откатывается вместе с транзакцией: без этого пробный
             # запуск сдвинул бы id (реальные озвучки получили бы 46..90, а не 1..45).
             seq = _sequence_state(cur) if args.dry_run else None
@@ -198,12 +201,9 @@ def run(args: argparse.Namespace) -> None:
                     name, last_value, is_called = seq
                     cur.execute("SELECT setval(%s, %s, %s)", (name, last_value, is_called))
 
-    prefix = "[DRY-RUN, изменения откатены] " if args.dry_run else ""
+    report = current()
+    report.created, report.updated = stats.created, stats.updated
+    report.metric("без изменений", stats.unchanged)
+    report.metric("записей в БД вне файла", stats.outside_file)
     for line in stats.changes:
-        print(f"  {line}")
-    print(f"\n{prefix}--- Сводка sync-voiceovers ---")
-    print(f"Создано: {stats.created}")
-    print(f"Обновлено: {stats.updated}")
-    print(f"Без изменений: {stats.unchanged}")
-    if stats.outside_file:
-        print(f"Записей в БД вне файла (не тронуты): {stats.outside_file}")
+        log.info("%s", line)

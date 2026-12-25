@@ -14,6 +14,7 @@ from typing import Any
 
 from pipeline.infrastructure.storage.json_files import load_json
 from pipeline.domain.text import slugify
+from pipeline.infrastructure.console import log
 
 UPSERT_GENRE_WITH_ID_SQL = """
 INSERT INTO genres (id, title, slug, created_at, updated_at)
@@ -114,12 +115,12 @@ def sync_genres_table(cur, genres_path: str) -> dict[str, int]:
     if kept_ids:
         cur.execute(DELETE_STALE_GENRES_SQL, {"kept_ids": tuple(kept_ids)})
         if cur.rowcount > 0:
-            print(f"  Удалено устаревших жанров из БД: {cur.rowcount}")
+            log.info(f"Удалено устаревших жанров из БД: {cur.rowcount}")
 
     cur.execute("SELECT COALESCE(MAX(id), 1) FROM genres;")
     max_id = cur.fetchone()[0]
     cur.execute("SELECT setval('genres_id_seq', %s, %s);", (max_id, max_id > 0))
-    print(f"Загружено жанров из {genres_path}: {len(index)}")
+    log.info(f"Загружено жанров из {genres_path}: {len(index)}")
     return index
 
 
@@ -158,5 +159,5 @@ def sync_genres_from_records(cur, records: list[dict[str, Any]]) -> dict[str, in
         genre_id = upsert_fallback_genre(cur, title)
         index[title.casefold()] = genre_id
 
-    print(f"Синхронизировано жанров из Kodik API: {len(index)}")
+    log.info(f"Синхронизировано жанров из Kodik API: {len(index)}")
     return index

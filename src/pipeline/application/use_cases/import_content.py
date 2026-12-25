@@ -47,6 +47,9 @@ from pipeline.infrastructure.database.repositories.images import copy_images_to_
 from pipeline.infrastructure.database.repositories.seo import SeoSupport, copy_seo_to_versions, detect_seo_support, set_seo_meta
 from pipeline.domain.richtext import build_richtext
 from pipeline.infrastructure.database.repositories.release_status import StatusSupport, detect_status_support, set_release_status
+from pipeline.infrastructure.console import log, progress
+from pipeline.domain.report import current
+from pipeline.infrastructure.database.connection import LockBusy
 
 # ─── SQL: content ───────────────────────────────────────────────
 
@@ -188,7 +191,7 @@ def require_content_columns(cur) -> None:
             cur.execute("ALTER TABLE content ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ")
         if "updated_at" in missing_time_cols:
             cur.execute("ALTER TABLE content ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ")
-        print("Добавлены отсутствующие колонки content.created_at / content.updated_at")
+        log.info("Добавлены отсутствующие колонки content.created_at / content.updated_at")
 
     ep_cols = table_columns(cur, "episodes")
     if "player_link" not in ep_cols:
@@ -529,6 +532,10 @@ def load_record(
             cur, content_id, rec["seasons"], renumber=renumber, stats=season_stats,
         )
 
+    if existing:
+        current().updated += 1
+    else:
+        current().created += 1
     return seasons_count, episodes_count
 
 
@@ -562,19 +569,19 @@ def main(argv: list[str] | None = None) -> None:
     with transaction(database_url()) as conn:
         with conn.cursor() as cur:
             if not try_advisory_lock(cur):
-                raise SystemExit("Другая задача пайплайна уже пишет в БД — запуск пропущен.")
+                raise LockBusy("Другая задача пайплайна уже пишет в БД — запуск пропущен.")
 
             require_content_columns(cur)
             status_support = detect_status_support(cur)
             franchise_support = detect_franchise_support(cur)
             seo_support = detect_seo_support(cur)
             if not franchise_support[0]:
-                print(
+                log.warning(
                     "Примечание: колонки content.franchise_id нет (миграция CMS "
                     "20261003_120000 не применена) — франшизы не сохраняются."
                 )
             if not status_support.content:
-                print(
+                log.warning(
                     f"Примечание: колонки content.{status_support.column} нет — "
                     "статус выхода (ongoing/released) не сохраняется."
                 )
@@ -584,66 +591,55 @@ def main(argv: list[str] | None = None) -> None:
             else:
                 genre_index = genres_mod.sync_genres_from_records(cur, records)
 
-            for idx, rec in enumerate(records, start=1):
-                if not rec.get("type"):
-                    skipped_no_type += 1
-                    continue
+            with progress("load: тайтлы", len(records)) as bar:
+                for idx, rec in enumerate(records, start=1):
+                    bar.advance()
+                    if not rec.get("type"):
+                        skipped_no_type += 1
+                        current().skip(rec.get("titleEn") or rec.get("kodikId"), "не определён type")
+                        continue
 
-                # SAVEPOINT на запись: одна битая запись не откатывает весь импорт.
-                index_snapshot = dict(genre_index)
-                unmapped_len = len(unmapped_genres)
-                cur.execute("SAVEPOINT rec")
-                try:
-                    s_count, ep_count = load_record(
-                        cur, rec, genre_index, unmapped_genres, status_support, franchise_support,
-                        seo_support, season_stats, members, renumber_cache,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    cur.execute("ROLLBACK TO SAVEPOINT rec")
-                    genre_index.clear()
-                    genre_index.update(index_snapshot)
-                    del unmapped_genres[unmapped_len:]
-                    label = rec.get("titleEn") or rec.get("kodikId") or f"#{idx}"
-                    failed.append(f"{label}: {exc}")
-                    print(f"  [ERR] {label}: {exc}")
-                    continue
-                cur.execute("RELEASE SAVEPOINT rec")
+                    # SAVEPOINT на запись: одна битая запись не откатывает весь импорт.
+                    index_snapshot = dict(genre_index)
+                    unmapped_len = len(unmapped_genres)
+                    cur.execute("SAVEPOINT rec")
+                    try:
+                        s_count, ep_count = load_record(
+                            cur, rec, genre_index, unmapped_genres, status_support, franchise_support,
+                            seo_support, season_stats, members, renumber_cache,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        cur.execute("ROLLBACK TO SAVEPOINT rec")
+                        genre_index.clear()
+                        genre_index.update(index_snapshot)
+                        del unmapped_genres[unmapped_len:]
+                        label = rec.get("titleEn") or rec.get("kodikId") or f"#{idx}"
+                        failed.append(f"{label}: {exc}")
+                        current().error(exc, label)
+                        log.error("%s: %s", label, exc)
+                        continue
+                    cur.execute("RELEASE SAVEPOINT rec")
 
-                inserted += 1
-                total_seasons += s_count
-                total_episodes += ep_count
-
-                if idx % 100 == 0:
-                    print(f"  ...обработано {idx} записей")
+                    inserted += 1
+                    total_seasons += s_count
+                    total_episodes += ep_count
 
     # Транзакция закоммичена — теперь можно сбросить кэш сайта.
     if inserted:
         notify_frontend()
 
-    print("\n--- Сводка ---")
-    print(f"Вставлено/обновлено записей content: {inserted}")
-    print(f"Пропущено (не определён type): {skipped_no_type}")
-    print(f"Ошибок: {len(failed)}")
-    print(f"Сезонов создано: {total_seasons}")
-    print(f"Сезонов перенумеровано (без создания дубля): {season_stats.renumbered}")
-    print(f"Дублей сезонов объединено: {season_stats.merged}")
+    report = current()
+    report.metric("сезонов создано", total_seasons)
+    report.metric("эпизодов создано", total_episodes)
+    report.metric("сезонов перенумеровано", season_stats.renumbered)
+    report.metric("дублей сезонов объединено", season_stats.merged)
     if season_stats.kept_extra:
-        print(
-            f"⚠ Лишних сезонов оставлено: {season_stats.kept_extra} "
-            "(в них есть серии, которых нет в основном сезоне — проверьте вручную)"
-        )
-    print(f"Эпизодов создано: {total_episodes}")
-
+        report.metric("лишних сезонов оставлено (проверьте вручную)", season_stats.kept_extra)
     if unmapped_genres:
         unique = sorted(set(unmapped_genres))
-        print(f"\n⚠ ВНИМАНИЕ: жанры из {args.merged} отсутствуют в genres.json ({len(unique)} шт.):")
-        print("Созданы как fallback. Проверьте genres.json — возможно, список нужно дополнить:")
-        for g in unique:
-            print(f"  ! {g}")
+        report.metric("unmapped-жанров", len(unique))
         save_json("unmapped_genres.json", unique)
-        print("Список сохранён в unmapped_genres.json")
-    else:
-        print(f"Все жанры из {args.merged} найдены в справочнике — расхождений нет.")
+        log.warning("Жанров нет в справочнике: %s (%s). Список в unmapped_genres.json", len(unique), ", ".join(unique))
 
     if failed:
         raise SystemExit(f"Импорт завершён с ошибками ({len(failed)} записей пропущено).")

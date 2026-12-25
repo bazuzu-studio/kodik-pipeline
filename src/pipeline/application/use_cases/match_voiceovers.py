@@ -32,6 +32,8 @@ from typing import Any, Callable
 from pipeline.infrastructure.providers.kodik.client import request_url
 from config.settings import kodik_token
 from pipeline.infrastructure.storage.json_files import load_json, save_json
+from pipeline.infrastructure.console import log
+from pipeline.domain.report import current
 
 TRANSLATIONS_URL = "https://kodik-api.com/translations/v2"
 DEFAULT_TYPES = "anime-serial,anime"
@@ -185,10 +187,10 @@ def untracked_translations(
 def print_untracked(untracked: list[tuple[int, str, int]]) -> None:
     if not untracked:
         return
-    print(f"\nОзвучки Kodik, которых нет в справочнике (по числу тайтлов), {len(untracked)}:")
+    log.info(f"Озвучки Kodik, которых нет в справочнике (по числу тайтлов), {len(untracked)}:")
     for tid, title, count in untracked:
-        print(f"  + {tid:<6} «{title}» ({count} тайтлов)")
-    print('  (чтобы подключить: допишите в voiceovers.json {"title": "...", "kodikTranslationId": ID}, затем sync-voiceovers и sync-dubs)')
+        log.info(f"  + {tid:<6} «{title}» ({count} тайтлов)")
+    log.info('  (чтобы подключить: допишите в voiceovers.json {"title": "...", "kodikTranslationId": ID}, затем sync-voiceovers и sync-dubs)')
 
 
 def fetch_translations(
@@ -211,37 +213,37 @@ def fetch_translations(
 
 def print_report(voiceovers: list[dict[str, Any]], report: MatchReport) -> None:
     titles = {v["slug"]: v["title"] for v in voiceovers}
-    print(f"\nНайдено: {len(report.matched)} из {len(voiceovers)}")
+    log.info(f"Найдено: {len(report.matched)} из {len(voiceovers)}")
     for slug, (tid, ktitle, count, how) in report.matched.items():
-        print(f"  ✓ {titles[slug]:<26} → {tid:<6} «{ktitle}» ({count} тайтлов; {how})")
+        log.info(f"  ok {titles[slug]:<26} → {tid:<6} «{ktitle}» ({count} тайтлов; {how})")
 
     if report.ambiguous:
-        print(f"\nНеоднозначно ({len(report.ambiguous)}) — выберите id вручную (kodikTranslationId в файле):")
+        log.info(f"Неоднозначно ({len(report.ambiguous)}) — выберите id вручную (kodikTranslationId в файле):")
         for slug, options in report.ambiguous.items():
-            print(f"  ? {titles[slug]}")
+            log.info(f"  ? {titles[slug]}")
             for tid, ktitle, count in options:
-                print(f"      {tid:<6} «{ktitle}» ({count} тайтлов)")
+                log.info(f"      {tid:<6} «{ktitle}» ({count} тайтлов)")
 
     if report.conflicts:
-        print("\nОдин id претендует на несколько озвучек (не записаны):")
+        log.info("Один id претендует на несколько озвучек (не записаны):")
         for tid, slugs in report.conflicts.items():
-            print(f"  ! {tid}: {', '.join(titles[s] for s in slugs)}")
+            log.info(f"  ! {tid}: {', '.join(titles[s] for s in slugs)}")
 
     if report.mismatches:
-        print("\nРасхождение с id, уже записанным в файле (не изменено):")
-        for slug, (current, found) in report.mismatches.items():
-            print(f"  ≠ {titles[slug]}: в файле {current}, в Kodik найдено {found}")
+        log.info("Расхождение с id, уже записанным в файле (не изменено):")
+        for slug, (in_file, found) in report.mismatches.items():
+            log.info(f"  != {titles[slug]}: в файле {in_file}, в Kodik найдено {found}")
 
     missing = report.not_found
     if missing:
-        print(f"\nНе найдено ({len(missing)}):")
+        log.info(f"Не найдено ({len(missing)}):")
         for slug in missing:
             hint = report.suggestions.get(slug)
             line = f"  – {titles[slug]}"
             if hint:
                 line += "   похожие: " + "; ".join(f"{t} «{n}» ({c})" for t, n, c in hint)
-            print(line)
-        print("  (добавьте у записи \"aliases\": [\"название в Kodik\"] и повторите)")
+            log.info(line)
+        log.info("  (добавьте у записи \"aliases\": [\"название в Kodik\"] и повторите)")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -255,13 +257,23 @@ def run(args: argparse.Namespace) -> None:
             entry["aliases"] = original["aliases"]
 
     translations = fetch_translations(args.token or kodik_token(), args.types)
-    print(f"Озвучек в Kodik ({args.types}): {len(translations)}")
+    log.info(f"Озвучек в Kodik ({args.types}): {len(translations)}")
     report = match_voiceovers(voiceovers, translations, pick_largest=args.pick_largest)
     print_report(voiceovers, report)
     print_untracked(untracked_translations(voiceovers, translations, report, getattr(args, "untracked", 15)))
 
+    stats = current()
+    stats.metric("найдено", len(report.matched))
+    for slug in report.not_found:
+        stats.skip(slug, "не найдена в Kodik")
+    for slug in report.ambiguous:
+        stats.skip(slug, "неоднозначно")
+    for slugs in report.conflicts.values():
+        for slug in slugs:
+            stats.skip(slug, "конфликт id")
+
     if not args.write:
-        print("\nФайл не изменён (добавьте --write, чтобы записать найденные id в voiceovers.json).")
+        log.info("Файл не изменён (добавьте --write, чтобы записать найденные id в voiceovers.json).")
         return
 
     written = 0
@@ -271,4 +283,5 @@ def run(args: argparse.Namespace) -> None:
             original["kodikTranslationId"] = found[0]
             written += 1
     save_json(path, raw)
-    print(f"\nЗаписано id в {path}: {written}. Дальше: python pipeline.py sync-voiceovers")
+    current().updated = written
+    log.info(f"Записано id в {path}: {written}. Дальше: python pipeline.py sync-voiceovers")

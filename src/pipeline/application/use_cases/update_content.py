@@ -34,6 +34,9 @@ from pipeline.infrastructure.http.revalidate import notify_frontend
 from pipeline.infrastructure.database.repositories.seasons import SeasonStats, sync_content_seasons
 from pipeline.domain.release_status import ONGOING
 from pipeline.infrastructure.database.repositories.release_status import StatusSupport, detect_status_support, set_release_status
+from pipeline.infrastructure.console import log, progress
+from pipeline.domain.report import current
+from pipeline.infrastructure.database.connection import LockBusy
 
 
 @dataclass
@@ -155,7 +158,7 @@ def update_record(cur, rec: dict[str, Any], support: StatusSupport, stats: Updat
             parts.append(f"дублей сезонов объединено: {season_stats.merged}")
         if status_changed:
             parts.append(f"статус → {rec.get('status')}")
-        print(f"  [UPD] {label}: {', '.join(parts)}")
+        log.info("обновлён %s: %s", label, ", ".join(parts))
     return True
 
 
@@ -188,7 +191,7 @@ def run(args: argparse.Namespace) -> None:
         delay=args.delay,
         max_pages=args.max_pages,
     )
-    print(f"\nОнгоингов получено из Kodik: {len(records)}")
+    log.info(f"Онгоингов получено из Kodik: {len(records)}")
     if not records:
         raise SystemExit(
             "Kodik не вернул ни одного онгоинга — похоже на сбой API или фильтра. "
@@ -200,7 +203,7 @@ def run(args: argparse.Namespace) -> None:
     stale_records: list[dict[str, Any]] = []
     stale_unreachable: list[str] = []
     if args.max_pages and not args.no_recheck:
-        print("--max-pages задан: список онгоингов неполный, перепроверка пропавших отключена.")
+        log.info("--max-pages задан: список онгоингов неполный, перепроверка пропавших отключена.")
         args.no_recheck = True
     if not args.no_recheck:
         with transaction(database_url()) as conn:
@@ -208,30 +211,32 @@ def run(args: argparse.Namespace) -> None:
                 support = detect_status_support(cur)
                 stale_ids = find_stale_ongoing(cur, seen_ids, support)
         if not support.content:
-            print(
+            log.info(
                 f"Колонки content.{support.column} нет — проверка завершившихся "
                 "тайтлов пропущена, статус не сохраняется."
             )
         if stale_ids:
             if len(stale_ids) > args.recheck_limit:
-                print(
+                log.info(
                     f"Пропавших онгоингов {len(stale_ids)}, проверяю первые "
                     f"{args.recheck_limit} (--recheck-limit)."
                 )
                 stale_ids = stale_ids[: args.recheck_limit]
-            print(f"Проверяю тайтлы, пропавшие из онгоингов: {len(stale_ids)}")
-            for kodik_id in stale_ids:
-                try:
-                    rec = api.fetch_by_kodik_id(kodik_id, token=token)
-                except RuntimeError as exc:
-                    print(f"  [WARN] {kodik_id}: {exc}")
-                    stale_unreachable.append(kodik_id)
-                    continue
-                if rec is None:
-                    print(f"  [WARN] {kodik_id}: Kodik не нашёл запись, статус не меняю")
-                    stale_unreachable.append(kodik_id)
-                else:
-                    stale_records.append(rec)
+            log.info(f"Проверяю тайтлы, пропавшие из онгоингов: {len(stale_ids)}")
+            with progress("перепроверка пропавших", len(stale_ids)) as bar:
+                for kodik_id in stale_ids:
+                    bar.advance()
+                    try:
+                        rec = api.fetch_by_kodik_id(kodik_id, token=token)
+                    except RuntimeError as exc:
+                        log.warning("%s: %s", kodik_id, exc)
+                        stale_unreachable.append(kodik_id)
+                        continue
+                    if rec is None:
+                        log.warning("%s: Kodik не нашёл запись, статус не меняю", kodik_id)
+                        stale_unreachable.append(kodik_id)
+                    else:
+                        stale_records.append(rec)
 
     # 3. Запись в БД одной транзакцией, каждая запись — в своём SAVEPOINT.
     stale_ids_seen = {id(r) for r in stale_records}
@@ -239,51 +244,48 @@ def run(args: argparse.Namespace) -> None:
     with transaction(database_url(), dry_run=args.dry_run) as conn:
         with conn.cursor() as cur:
             if not try_advisory_lock(cur):
-                raise SystemExit("Другая задача пайплайна уже пишет в БД — запуск пропущен.")
+                raise LockBusy("Другая задача пайплайна уже пишет в БД — запуск пропущен.")
             support = detect_status_support(cur)
             stats.stamp_available = "first_available_at" in table_columns(cur, "episodes")
 
-            for rec in records + stale_records:
-                stats.checked += 1
-                label = rec.get("titleRu") or rec.get("titleEn") or rec.get("kodikId")
-                cur.execute("SAVEPOINT upd")
-                try:
-                    found = update_record(cur, rec, support, stats)
-                except Exception as exc:  # noqa: BLE001
-                    cur.execute("ROLLBACK TO SAVEPOINT upd")
-                    stats.errors.append(f"{label}: {exc}")
-                    print(f"  [ERR] {label}: {exc}")
-                    continue
-                cur.execute("RELEASE SAVEPOINT upd")
-                if not found:
-                    stats.missing.append(str(label))
-                elif id(rec) in stale_ids_seen:
-                    stats.finished.append(f"{label} → {rec.get('status')}")
+            with progress("update-ongoing: тайтлы", len(records) + len(stale_records)) as bar:
+                for rec in records + stale_records:
+                    bar.advance()
+                    stats.checked += 1
+                    label = rec.get("titleRu") or rec.get("titleEn") or rec.get("kodikId")
+                    cur.execute("SAVEPOINT upd")
+                    try:
+                        found = update_record(cur, rec, support, stats)
+                    except Exception as exc:  # noqa: BLE001
+                        cur.execute("ROLLBACK TO SAVEPOINT upd")
+                        stats.errors.append(f"{label}: {exc}")
+                        current().error(exc, label)
+                        log.error("%s: %s", label, exc)
+                        continue
+                    cur.execute("RELEASE SAVEPOINT upd")
+                    if not found:
+                        stats.missing.append(str(label))
+                    elif id(rec) in stale_ids_seen:
+                        stats.finished.append(f"{label} → {rec.get('status')}")
 
     # Транзакция закоммичена — сбрасываем кэш сайта, если что-то изменилось.
     if not args.dry_run and stats.titles_changed:
         notify_frontend()
 
-    prefix = "[DRY-RUN, изменения откатены] " if args.dry_run else ""
-    print(f"\n{prefix}--- Сводка update-ongoing ---")
-    print(f"Проверено тайтлов: {stats.checked}")
-    print(f"Изменилось тайтлов: {stats.titles_changed}")
-    print(f"Новых серий: {stats.new_episodes}")
-    print(f"Обновлено ссылок: {stats.changed_links}")
-    print(f"Новых сезонов: {stats.new_seasons}")
-    print(f"Дублей сезонов объединено: {stats.merged_seasons}")
-    print(f"Смен статуса: {stats.status_changed}")
-    if stats.finished:
-        print(f"Пропали из онгоингов: {len(stats.finished)}")
-        for line in stats.finished:
-            print(f"  ✓ {line}")
-    if stale_unreachable:
-        print(f"Не удалось перепроверить: {len(stale_unreachable)} (повторится при следующем запуске)")
-    if stats.missing:
-        print(f"Нет в БД (появятся после `sync`): {len(stats.missing)}")
-        for label in stats.missing[:20]:
-            print(f"  ? {label}")
-        if len(stats.missing) > 20:
-            print(f"  ...и ещё {len(stats.missing) - 20}")
+    report = current()
+    report.created = stats.new_episodes + stats.new_seasons
+    report.updated = stats.titles_changed
+    for label in stats.missing:
+        report.skip(label, "нет в БД (появится после sync)")
+    for kodik_id in stale_unreachable:
+        report.skip(f"kodik {kodik_id}", "не удалось перепроверить")
+    for label, value in (("проверено тайтлов", stats.checked), ("новых серий", stats.new_episodes),
+                         ("новых сезонов", stats.new_seasons), ("обновлено ссылок", stats.changed_links),
+                         ("дублей сезонов объединено", stats.merged_seasons),
+                         ("смен статуса", stats.status_changed)):
+        report.metric(label, value)
+    for line in stats.finished:
+        log.info("пропал из онгоингов: %s", line)
+
     if stats.errors:
         raise SystemExit(f"Обновление завершено с ошибками: {len(stats.errors)}")

@@ -28,6 +28,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from pipeline.infrastructure.console import log
 
 ANILIST_URL = os.environ.get("ANILIST_URL", "").strip() or "https://graphql.anilist.co"
 PER_PAGE = 50  # максимум AniList
@@ -94,7 +95,7 @@ def post_json(payload: dict[str, Any], *, timeout: float = 30.0, retries: int = 
             raw = exc.read().decode("utf-8", errors="replace")
             if exc.code == 429:
                 wait = _retry_after(exc)
-                print(f"  [AniList] лимит запросов, жду {wait:.0f} с")
+                log.warning("AniList: лимит запросов, жду %.0f с", wait)
                 _sleep(wait)
                 last_error = exc
                 continue
